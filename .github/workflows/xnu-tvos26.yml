@@ -23,7 +23,7 @@ on:
       apply_raphael_patches:
         description: Try applying raphael 0260 board/keys/touch patch on top of Bergamota patches-12377
         type: boolean
-        default: true
+        default: false
       strict_raphael_patches:
         description: Fail build if raphael 0260 patch does not apply cleanly on 12377 (false = warn and build base SWEET SM8150 kernel)
         type: boolean
@@ -42,7 +42,7 @@ env:
   BERGAMOTA_REPO: https://github.com/ry-diffusion/Bergamota
   MACOS_VERSION: ${{ inputs.macos_version || '26.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
-  MACHINE_CONFIG: SWEET
+  MACHINE_CONFIG: BERGAMOTA
   CACHE_VERSION: v1-12377
   CCACHE: ccache
   CCACHE_DIR: ${{ github.workspace }}/.ccache

@@ -162,6 +162,7 @@ jobs:
           sudo losetup -d "$DEV"
 
       - name: Set SSH authorized_keys (if provided)
+        if: inputs.ssh_pubkey != ''
         env:
           SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
         run: |
