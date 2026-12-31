@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           BASE=$(find /tmp/dl/fw -name '*.img' -type f | head -1)
-          KERN=$(find /tmp/dl/kern -name 'kernel.*' -type f ! -name '*.dSYM*' ! -name '*.log' | head -1)
+          KERN=$(find /tmp/dl/kern -type f \( -name 'kernel.development.*' -o -name 'kernel.release.*' -o -name 'kernel.macho' \) ! -name '*.dSYM*' ! -name '*.log' ! -name '*.a' ! -name '*.exp' ! -name '*.link*' | head -1)
           [ -f "$BASE" ] || { echo "No base .img found in firmware-only artifact"; exit 1; }
           [ -f "$KERN" ] || { echo "No kernel.* found in kernel artifact"; exit 1; }
           echo "BASE=$BASE"

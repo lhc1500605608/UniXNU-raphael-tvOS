@@ -125,6 +125,7 @@ jobs:
             SWEET_QUIET=1 \
             RENEGADE_NO_POSTERBOARD=1 \
             RENEGADE_NO_BGMTL=1 \
+            RENEGADE_NO_BGLRENDER=1 \
             RENEGADE_NO_JB=1 \
             RENEGADE_NO_WALLPAPER=1 \
             RENEGADE_SSH_PUBKEY="$RENEGADE_SSH_PUBKEY" \

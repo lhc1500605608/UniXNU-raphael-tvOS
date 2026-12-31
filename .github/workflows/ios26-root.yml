@@ -1,0 +1,153 @@
+name: iOS 26 root (Renegade, iPhone12,1 26.6.2)
+
+# Builds the iOS 26.6.2 (23G90, iPhone12,1 / N104AP) HFS+ root for Redmi K20 Pro (raphael, SM8150)
+# paired with our xnu-12377 (BERGAMOTA) kernel and built-in bgl-launch (OSMesa software GL renderer).
+
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: Root HFS+ image size (20g fits 30.66 GiB userdata with margin)
+        required: false
+        default: "20g"
+      jobs:
+        description: Parallel copy/pacstrip jobs (empty = nproc)
+        required: false
+        default: ""
+      ssh_pubkey:
+        description: Optional OpenSSH public key for root over USB SSH
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios26-root-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RENEGADE_TARGET: ios26
+
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare workspace on large disk
+        run: |
+          set -euo pipefail
+          df -h / /mnt || true
+          sudo mkdir -p /mnt/renegade-research && sudo chown "$USER" /mnt/renegade-research
+          rm -rf research && ln -s /mnt/renegade-research research
+          chmod +x tools/renegade/renegade tools/renegade/*.sh
+          python3 tools/renegade/targets.py
+
+      - name: Host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3 curl hfsprogs util-linux zstd dropbear-bin \
+            cmake g++ git libfuse3-dev libbz2-dev zlib1g-dev libattr1-dev fuse3 \
+            pkg-config libtool autoconf
+          sudo modprobe hfsplus && grep hfsplus /proc/filesystems || true
+
+      - name: Build apfs-fuse
+        run: |
+          set -euo pipefail
+          git clone -q --recursive https://github.com/sgan81/apfs-fuse /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release >/tmp/apfs-cmake.log
+          make -C /tmp/apfs-fuse/build -j"$(nproc)" >/tmp/apfs-make.log 2>&1 || { tail -40 /tmp/apfs-make.log; exit 1; }
+          sudo install /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/
+          command -v apfs-fuse
+
+      - name: Install ipsw CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -sL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/blacktop/ipsw/releases/latest -o /tmp/ipsw.json
+          URL=$(python3 - <<'PY'
+          import json, sys
+          r = json.load(open('/tmp/ipsw.json'))
+          if 'assets' not in r:
+              sys.exit('GitHub API: %s' % r.get('message', r))
+          for a in r['assets']:
+              n = a['name']
+              if n.startswith('ipsw_') and 'linux_x86_64' in n and n.endswith('.deb'):
+                  print(a['browser_download_url']); break
+          PY
+          )
+          [ -n "$URL" ] || { echo "no ipsw linux .deb asset"; exit 1; }
+          curl -sL --retry 3 "$URL" -o /tmp/ipsw.deb
+          sudo apt-get install -y -qq /tmp/ipsw.deb
+          ipsw version 2>/dev/null | head -1 || true
+
+      - name: Fetch and decrypt iOS 26.6.2 OS + Cryptex dmgs
+        run: |
+          set -euo pipefail
+          bash tools/renegade/renegade fetch 2>&1 | tail -40
+          du -sh research/* 2>/dev/null | head
+
+      - name: Fetch prebuilt berga-tools (bgl-launch, libOSMesa, dropbear, dash, toybox)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo -E bash tools/renegade/renegade fetch-tools 2>&1 | tail -20
+
+      - name: Extract N104AP DeviceTree from IPSW (for raphael iOS 26 ADT)
+        run: |
+          set -euo pipefail
+          URL=$(ipsw download ipsw --device iPhone12,1 --version 26.6.2 --urls | tail -1)
+          mkdir -p /tmp/n104
+          python3 tools/remotezip.py "$URL" DeviceTree.n104ap.im4p /tmp/n104
+          IM4P=$(find /tmp/n104 -name 'DeviceTree.n104ap.im4p' | head -1)
+          [ -f "$IM4P" ] || { echo "DeviceTree.n104ap.im4p not found"; exit 1; }
+          ipsw img4 im4p extract "$IM4P" -o /tmp/n104/n104ap.adt
+          ls -lh /tmp/n104/n104ap.adt
+
+      - name: Build iOS 26.6.2 HFS+ root image (with bgl-launch software GL)
+        env:
+          RENEGADE_SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          JOBS="${{ inputs.jobs }}"
+          [ -n "$JOBS" ] || JOBS="$(nproc)"
+          # Keep bglrender ON (default) so backboardd uses bgl-launch + libOSMesa on CPU!
+          # Disable iOS 18-only bgmtl/posterboard/jb for clean first iOS 26 screen bring-up.
+          sudo -E env \
+            SWEET_QUIET=1 \
+            RENEGADE_NO_BGMTL=1 \
+            RENEGADE_NO_POSTERBOARD=1 \
+            RENEGADE_NO_JB=1 \
+            RENEGADE_SSH_PUBKEY="$RENEGADE_SSH_PUBKEY" \
+            bash tools/renegade/renegade root --delete-sources --no-jb --size "${{ inputs.size }}" --jobs "$JOBS" 2>&1 | tail -100
+          sudo chown -R "$USER" research
+          find -L research -maxdepth 4 \( -name '*.img' -o -name '*.simg' \) -exec ls -lh {} \;
+
+      - name: Compress and stage iOS 26 root + N104AP ADT
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/upload
+          cp /tmp/n104/n104ap.adt /tmp/upload/n104ap.adt
+          simg=$(find -L research -name '*.simg' -type f | head -1 || true)
+          if [ -n "$simg" ]; then
+            zstd -q -T0 -6 "$simg" -o /tmp/upload/ios26-root.simg.zst
+          else
+            raw=$(find -L research -name '*.img' -type f -size +1G | head -1 || true)
+            [ -n "$raw" ] || { echo "no root image to pack"; exit 1; }
+            zstd -q -T0 -6 "$raw" -o /tmp/upload/ios26-root.img.zst
+          fi
+          ls -lh /tmp/upload
+          sha256sum /tmp/upload/*
+
+      - name: Upload iOS 26 root artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios26-root
+          path: /tmp/upload/
+          retention-days: 14
