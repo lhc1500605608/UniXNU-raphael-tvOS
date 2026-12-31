@@ -25,13 +25,13 @@ on:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
       apply_raphael_patches:
-        description: Try applying raphael 0260 board/keys/touch patch on top of Bergamota patches-12377
+        description: Apply raphael 9260 board/keys/touch patch (GT9886 touch + vol-up key) on top of Bergamota patches-12377
         type: boolean
-        default: false
+        default: true
       strict_raphael_patches:
-        description: Fail build if raphael 0260 patch does not apply cleanly on 12377 (false = warn and build base SWEET SM8150 kernel)
+        description: Fail build if raphael 9260 patch does not apply cleanly on 12377
         type: boolean
-        default: false
+        default: true
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
@@ -86,9 +86,9 @@ jobs:
             cp "$f" "$PDIR/"
           done
 
-          # Optionally layer K20 Pro's board/keys/touch patch (0260) on top
+          # Layer K20 Pro's ported 12377 board/keys/touch patch (GT9886 touch + PM8150 vol-up)
           if [ "${{ inputs.apply_raphael_patches }}" = "true" ]; then
-            cp xnu/patches-11215/0260-raphael-board-keys-touch.patch "$PDIR/zz-bergamota-9260-raphael-board-keys-touch.patch"
+            cp xnu/patches-12377/9260-raphael-board-keys-touch.patch "$PDIR/zz-bergamota-9260-raphael-board-keys-touch.patch"
           fi
 
           if [ "${{ inputs.use_kdk }}" != "true" ]; then
