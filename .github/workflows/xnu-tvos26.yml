@@ -15,8 +15,12 @@ on:
         description: GitHub Actions macOS runner (macos-26 recommended for Xcode 26.x)
         default: "macos-26"
       xcode_version:
-        description: Specific Xcode version prefix on the runner (empty = auto-select 26.x)
+        description: Specific Xcode version prefix on the runner (empty = auto-select 26.1 / oldest 26.x)
         default: ""
+      use_kdk:
+        description: Download KDK for TrustCache/API.h headers (required on macOS 26.x)
+        type: boolean
+        default: true
       kernel_config:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
@@ -73,7 +77,7 @@ jobs:
           mkdir -p "$PDIR"
           for f in bergamota/xnu/patches-12377/*.patch bergamota/xnu/patches-12377/*.sh; do
             [ -e "$f" ] || continue
-            cp "$f" "$PDIR/sweet-$(basename "$f")"
+            cp "$f" "$PDIR/zz-bergamota-$(basename "$f")"
           done
           # Copy any helper C/H files staged by *.sh scripts inside patches-12377
           for f in bergamota/xnu/patches-12377/*; do
@@ -84,11 +88,14 @@ jobs:
 
           # Optionally layer K20 Pro's board/keys/touch patch (0260) on top
           if [ "${{ inputs.apply_raphael_patches }}" = "true" ]; then
-            cp xnu/patches-11215/0260-raphael-board-keys-touch.patch "$PDIR/sweet-9260-raphael-board-keys-touch.patch"
+            cp xnu/patches-11215/0260-raphael-board-keys-touch.patch "$PDIR/zz-bergamota-9260-raphael-board-keys-touch.patch"
           fi
 
-          # No Apple KDK required when using stub CoreEntitlements
-          rm -f "$PDIR/00_setup_coreentitlements.sh"
+          if [ "${{ inputs.use_kdk }}" != "true" ]; then
+            rm -f "$PDIR/00_setup_coreentitlements.sh"
+            mkdir -p "$RUNNER_TEMP/no-kdk"
+            echo "KDKROOT=$RUNNER_TEMP/no-kdk" >> "$GITHUB_ENV"
+          fi
 
           # libfirehose_kernel is built arm64e-only; SWEET kernel is plain arm64
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
@@ -109,8 +116,9 @@ jobs:
           if [ -n "${{ inputs.xcode_version }}" ]; then
             XC=$(ls -d /Applications/Xcode_${{ inputs.xcode_version }}*.app | sort -V | tail -1)
           else
-            XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
-            [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+            XC=$(ls -d /Applications/Xcode_26.1*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | head -1 || true)
+            [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
           fi
           echo "Selected Xcode: $XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
@@ -128,11 +136,9 @@ jobs:
           restore-keys: |
             ccache-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VER }}-${{ env.MACOS_VERSION }}-
 
-      - name: Build xnu-12377 (SWEET)
+      - name: Build xnu-12377 (BERGAMOTA)
         run: |
           set -euo pipefail
-          mkdir -p "$PWD/no-kdk"
-          export KDKROOT="$PWD/no-kdk"
           export BOUND_CHECKS=0
           if [ "${{ inputs.keep_going }}" = "true" ]; then
             export MAKEFLAGS="-k"
