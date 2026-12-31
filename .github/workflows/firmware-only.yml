@@ -35,9 +35,9 @@ on:
         type: choice
         options: [xiaomi-raphael, xiaomi-cepheus]
       kernel_run_id:
-        description: workflow run that holds the raphael-kernel artifact
+        description: workflow run that holds the raphael-kernel artifact (empty = pack placeholder kernel for standalone UEFI base image)
         required: false
-        default: "41798632101"
+        default: ""
       target:
         description: EDK II build target
         required: false
@@ -55,28 +55,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Reuse the kernel built by an earlier run
+      - name: Reuse the kernel built by an earlier run (or placeholder for standalone UEFI)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p inputs/raphael
-          curl -sL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ inputs.kernel_run_id }}/artifacts" -o /tmp/arts.json
-          ID=$(python3 - <<'PY'
-          import json
-          names = ('raphael-kernel', 'xnu-kernel')
-          arts = json.load(open('/tmp/arts.json'))['artifacts']
-          for a in arts:
-            if a['name'] in names:
-              print(a['id']); break
-          PY
-          )
-          curl -sL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$ID/zip" -o /tmp/k.zip
-          python3 -c "import zipfile;zipfile.ZipFile('/tmp/k.zip').extractall('inputs/raphael')"
-          # xnu.yml publishes kernel.development.sweet; the payload packer reads kernel.macho.
-          if [ -f inputs/raphael/kernel.development.sweet ] && [ ! -f inputs/raphael/kernel.macho ]; then
-            cp inputs/raphael/kernel.development.sweet inputs/raphael/kernel.macho
+          ID=""
+          if [ -n "${{ inputs.kernel_run_id }}" ]; then
+            curl -sL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ inputs.kernel_run_id }}/artifacts" -o /tmp/arts.json
+            ID=$(python3 -c 'import json; arts=json.load(open("/tmp/arts.json")).get("artifacts",[]); print(next((a["id"] for a in arts if a["name"] in ("raphael-kernel","xnu-kernel","xnu-12377-raphael")), ""))')
+          fi
+          if [ -n "$ID" ]; then
+            curl -sL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$ID/zip" -o /tmp/k.zip
+            python3 -c "import zipfile;zipfile.ZipFile('/tmp/k.zip').extractall('inputs/raphael')"
+            if [ -f inputs/raphael/kernel.development.sweet ] && [ ! -f inputs/raphael/kernel.macho ]; then
+              cp inputs/raphael/kernel.development.sweet inputs/raphael/kernel.macho
+            fi
+          else
+            echo "No kernel artifact specified/found; generating 64 KiB placeholder kernel.macho (tvos-boot.yml will replace it)"
+            dd if=/dev/zero of=inputs/raphael/kernel.macho bs=1024 count=64 status=none
           fi
           ls -l inputs/raphael
 

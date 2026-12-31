@@ -621,13 +621,17 @@ def stage_verify(a, img, rootmnt):
         R = rootmnt
         is_tvos = TARGET.get('os_type') == 'tvos'
         is_arm64 = TARGET.get('arch') == 'arm64'
-        shell_app = 'System/Library/CoreServices/PineBoard.app/PineBoard' if is_tvos else 'System/Library/CoreServices/SpringBoard.app/SpringBoard'
         dsc_name = 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64' if is_arm64 else 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
-        req_paths = ['sbin/launchd', 'usr/lib/dyld', shell_app,
+        req_paths = ['sbin/launchd', 'usr/lib/dyld',
                      'usr/libexec/xpcproxy', 'System/Library/xpc/launchd.plist',
                      dsc_name, 'bin/sh',
                      'System/Library/CoreServices/SystemVersion.plist']
-        if not is_tvos:
+        if is_tvos:
+            pb_cands = ('Applications/PineBoard.app/PineBoard', 'System/Library/CoreServices/PineBoard.app/PineBoard')
+            pb_found = next((c for c in pb_cands if os.path.exists(os.path.join(R, c))), None)
+            chk(pb_found is not None, f'exists PineBoard ({pb_found or pb_cands})')
+        else:
+            req_paths.append('System/Library/CoreServices/SpringBoard.app/SpringBoard')
             req_paths.append('Library/Wallpaper/Collections')
         for p in req_paths:
             if p == 'bin/sh' and shell is None:
@@ -669,7 +673,8 @@ def stage_verify(a, img, rootmnt):
             chk(not comp, 'no HFS-compressed files')
         # signatures of a sample of rewritten Mach-Os
         machos = []
-        for sub in ('sbin', 'usr/libexec', 'usr/sbin', 'System/Library/CoreServices/SpringBoard.app'):
+        macho_dirs = ('sbin', 'usr/libexec', 'usr/sbin', 'Applications/PineBoard.app' if is_tvos else 'System/Library/CoreServices/SpringBoard.app')
+        for sub in macho_dirs:
             for r_, d_, f_ in os.walk(os.path.join(R, sub)):
                 for f in f_:
                     p = os.path.join(r_, f)

@@ -94,14 +94,7 @@ jobs:
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
 
           if [ "${{ inputs.strict_raphael_patches }}" = "true" ]; then
-            python3 - <<'PY'
-            p = 'dxb/build.sh'
-            s = open(p).read()
-            needle = '                warning "Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}"\n'
-            if needle in s:
-                s = s.replace(needle, needle + '                case "$(basename "${PATCH}")" in [0-9]*|sweet-*) error "our patch does not apply: ${PATCH}"; exit 1 ;; esac\n')
-                open(p, 'w').write(s)
-            PY
+            python3 -c 'p="dxb/build.sh"; s=open(p).read(); n="                warning \"Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}\"\n"; open(p,"w").write(s.replace(n, n+"                case \"$(basename \"${PATCH}\")\" in [0-9]*|sweet-*) error \"our patch does not apply: ${PATCH}\"; exit 1 ;; esac\n")) if n in s else None'
           fi
           echo "Total files in $PDIR: $(ls "$PDIR" | wc -l)"
 
