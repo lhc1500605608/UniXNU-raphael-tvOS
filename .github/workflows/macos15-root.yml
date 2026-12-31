@@ -1,0 +1,400 @@
+name: macOS 15.3 recovery root (HFS)
+
+# Builds an HFS+ root image from the macOS 15.3 (24D60) recovery volume (BaseSystem), the macOS
+# userland whose kernel is this repository's xnu-11215.81.4 (macOS 15.3 = Darwin 24.3.0).
+#
+# Facts verified on 2026-11-30 from the IPSW member 022-18354-074.dmg.aea (822 MB, AEA):
+#   * it decrypts to a 2.52 GB raw image: GPT + one APFS container (NXSB at 0x4420), one volume
+#   * SystemVersion.plist: macOS 15.3 / 24D60; /sbin/launchd, /usr/lib/dyld, 978 MB dyld cache
+#   * every Mach-O is arm64e -> pacstrip.py rewrites it for a CPU without pointer authentication
+# The recovery volume is not sealed, so no SSV/APFS boot path is needed for it: HFS + the kernel's
+# built-in HFS driver (patch 0026) is enough. The full macOS system volume is a later stage.
+#
+# Host: ubuntu (passwordless sudo) because the build mounts loop devices, like ios18-root.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: Root image size passed to mkfs
+        required: false
+        default: "6g"
+      strip_cache:
+        description: Also PAC-strip the 978 MB dyld shared cache (slow)
+        required: false
+        default: "true"
+      jobs:
+        description: Parallel jobs (empty = nproc)
+        required: false
+        default: ""
+      ssh_pubkey:
+        description: Optional SSH public key installed into /var/root/.ssh/authorized_keys
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos15-root-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IPSW_URL: https://updates.cdn-apple.com/2025WinterFCS/fullrestores/072-08269/7CAAB9F7-E970-428D-8764-4CD7BCD105CD/UniversalMac_15.3_24D60_Restore.ipsw
+  BASE_DMG: 022-18354-074.dmg.aea
+
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Big disk for the build tree
+        run: |
+          set -euo pipefail
+          df -h / /mnt || true
+          sudo mkdir -p /mnt/macos-build && sudo chown "$USER" /mnt/macos-build
+          echo "WORK=/mnt/macos-build" >> "$GITHUB_ENV"
+
+      - name: Host packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          # dmg2img/apfs-fuse are not used any more: 7z reads the dmg's APFS volume directly.
+          PKGS="python3 curl hfsprogs util-linux zstd p7zip-full rsync fdisk openssh-client"
+          sudo apt-get install -y -qq --no-install-recommends $PKGS || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends $PKGS
+          }
+          sudo modprobe hfsplus && grep hfsplus /proc/filesystems
+
+      - name: Install the ipsw CLI (AEA decryption)
+        run: |
+          set -euo pipefail
+          # Pinned: the unauthenticated api.github.com/releases/latest lookup is rate limited on runner IPs.
+          URL=https://github.com/blacktop/ipsw/releases/download/v3.1.756/ipsw_3.1.756_linux_x86_64.deb
+          curl -sL --retry 3 --max-time 300 "$URL" -o /tmp/ipsw.deb
+          sudo apt-get install -y -qq /tmp/ipsw.deb
+          ipsw version | head -2
+
+      - name: Fetch and decrypt BaseSystem (822 MB of the 15.4 GiB IPSW)
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          python3 "$GITHUB_WORKSPACE/tools/remotezip.py" "$IPSW_URL" "=$BASE_DMG" .
+          python3 "$GITHUB_WORKSPACE/tools/remotezip.py" "$IPSW_URL" '=BuildManifest.plist' . >/dev/null
+          ls -l "$BASE_DMG"
+          ipsw fw aea "$BASE_DMG" -o .
+          rm -f "$BASE_DMG"
+          ls -l ./*.dmg
+
+      - name: Extract the recovery volume (7z reads the dmg's APFS directly)
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          DMG=$(ls ./*.dmg | head -1)
+          echo "dmg: $DMG"
+          mkdir -p basetree
+          # Verified locally: 7z 26.x descends into the dmg, its GPT and the APFS volume, keeps symlinks.
+          # The tree is 2.6 GB with /sbin/launchd, /usr/lib/dyld and the 978 MB dyld cache.
+          # 7z exits 1 on the 10 in-volume symlinks whose target starts with ../ ("Dangerous symbolic link
+          # path was ignored", e.g. System/Library/User Template -> ../../Library/User Template); everything
+          # else is extracted. Recreate them from the log, then verify the tree.
+          7z x -y "$DMG" -o"$WORK/basetree" >/tmp/7z.log 2>&1 || true
+          grep 'Dangerous symbolic link path was ignored' /tmp/7z.log \
+            | sed -E 's/.*ignored : (.*) : (.*)$/\1|\2/' > /tmp/danger.txt || true
+          echo "== ignored symlinks to recreate: $(wc -l < /tmp/danger.txt)"
+          python3 - <<'PY'
+          import os, sys
+          root = os.environ['WORK'] + '/basetree'
+          n = 0
+          for line in open('/tmp/danger.txt'):
+              line = line.rstrip('\n')
+              if '|' not in line:
+                  continue
+              path, target = line.split('|', 1)
+              if target.startswith(root + '/'):
+                  target = target[len(root):]
+              dst = os.path.join(root, path)
+              os.makedirs(os.path.dirname(dst), exist_ok=True)
+              if os.path.lexists(dst):
+                  os.unlink(dst)
+              os.symlink(target, dst)
+              n += 1
+          print('recreated', n, 'symlinks')
+          fixed = 0
+          for dp, dns, fns in os.walk(root):
+              for fn in dns + fns:
+                  p = os.path.join(dp, fn)
+                  if os.path.islink(p):
+                      t = os.readlink(p)
+                      if t.startswith(root + '/'):
+                          os.unlink(p)
+                          os.symlink(t[len(root):], p)
+                          fixed += 1
+          print('stripped host prefix from', fixed, 'symlinks')
+          bad = []
+          for dp, dns, fns in os.walk(root):
+              for fn in dns + fns:
+                  p = os.path.join(dp, fn)
+                  if os.path.islink(p):
+                      t = os.readlink(p)
+                      if 'basetree' in t or 'macos-build' in t:
+                          bad.append((p, t))
+          assert not bad, f'broken host-prefixed symlinks: {bad[:5]}'
+          PY
+          du -sh "$WORK/basetree"
+          ls "$WORK/basetree"
+          test -x "$WORK/basetree/sbin/launchd" || { echo "no launchd in the tree"; exit 1; }
+          test -f "$WORK/basetree/System/Library/dyld/dyld_shared_cache_arm64e" || { echo "no dyld cache"; exit 1; }
+          python3 - <<'PY'
+          import plistlib
+          d = plistlib.load(open('/mnt/macos-build/basetree/System/Library/CoreServices/SystemVersion.plist', 'rb'))
+          print('SystemVersion:', d['ProductName'], d['ProductVersion'], d['ProductBuildVersion'])
+          assert d['ProductBuildVersion'] == '24D60', d
+          PY
+          ls -l "$WORK/basetree/System/Library/dyld/"
+
+      - name: Create and populate the HFS+ root image
+        env:
+          SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          IMG="$WORK/macos15-recovery.img"
+          truncate -s "${{ inputs.size }}" "$IMG"
+          mkfs.hfsplus -v MACOSRX -s "$IMG"      # case-sensitive HFSX, like the iOS 18 root
+          sudo mkdir -p /mnt/macosroot
+          RDEV=$(sudo losetup --find --show "$IMG")
+          echo "RDEV=$RDEV" >> "$GITHUB_ENV"
+          sudo mount -t hfsplus -o rw,force "$RDEV" /mnt/macosroot
+          sudo rsync -aHAX --numeric-ids --info=progress2 "$WORK/basetree/" /mnt/macosroot/ | tail -5
+          # Single-volume HFS root has no separate APFS Data mount or kernel tmpfs: pre-populate
+          # /System/Volumes/Data from Templates/Data so /private, /etc, /var, /tmp, /Library and
+          # /var/db/dslocal/nodes exist at first launchd exec.
+          sudo rsync -aHAX --numeric-ids "$WORK/basetree/System/Library/Templates/Data/" /mnt/macosroot/System/Volumes/Data/
+          D=/mnt/macosroot/System/Volumes/Data
+          sudo mkdir -p "$D/private/var/log/dm" "$D/private/var/tmp/RecoveryTemp" \
+            "$D/private/var/tmp/InstallerCookies" "$D/private/var/tmp/OSISPredicateUpdateProductTemp" \
+            "$D/private/var/root/Library/Keychains" "$D/private/var/root/Library/Containers" \
+            "$D/private/var/db/mds" "$D/Library/LaunchDaemons" \
+            "$D/private/var/db/diagnostics/timesync" "$D/private/var/db/uuidtext" \
+            "$D/private/var/keybags" "$D/private/var/empty" \
+            "$D/private/var/root/.ssh" "$D/private/etc/ssh/sshd_config.d"
+          sudo chmod 1777 "$D/private/tmp" "$D/private/var/tmp" "$D/private/var/db/mds"
+          sudo chmod 751 "$D/private/var/db/diagnostics"
+          sudo chmod 700 "$D/private/var/keybags" "$D/private/var/root/.ssh"
+          sudo chmod 755 "$D/private/var/empty"
+          for d in "$D/private/var/db/diagnostics" "$D/private/var/db/diagnostics/timesync" "$D/private/var/db/uuidtext"; do
+            sudo touch "$d/.migrated"
+            sudo chmod 644 "$d/.migrated"
+          done
+          sudo tee "$D/private/var/keybags/systembag.kb" >/dev/null <<'KB'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>
+          KB
+          sudo chmod 600 "$D/private/var/keybags/systembag.kb"
+          # Enable logd in BaseSystem/Recovery and remove _PanicOnCrash so double crash never panics.
+          if [ -f /mnt/macosroot/System/Library/LaunchDaemons/com.apple.logd.plist ]; then
+            sudo python3 - <<'PY'
+          import plistlib
+          p = '/mnt/macosroot/System/Library/LaunchDaemons/com.apple.logd.plist'
+          with open(p, 'rb') as f:
+              d = plistlib.load(f)
+          d.pop('_LimitLoadToVariant', None)
+          d.pop('_PanicOnCrash', None)
+          with open(p, 'wb') as f:
+              plistlib.dump(d, f)
+          PY
+            sudo chmod 644 /mnt/macosroot/System/Library/LaunchDaemons/com.apple.logd.plist
+          fi
+          if [ -f /mnt/macosroot/System/Library/LaunchDaemons/com.apple.opendirectorydInstaller.plist ]; then
+            sudo python3 - <<'PY'
+          import plistlib
+          p = '/mnt/macosroot/System/Library/LaunchDaemons/com.apple.opendirectorydInstaller.plist'
+          with open(p, 'rb') as f:
+              d = plistlib.load(f)
+          d.setdefault('MachServices', {})['com.apple.private.opendirectoryd.rpc'] = True
+          with open(p, 'wb') as f:
+              plistlib.dump(d, f)
+          PY
+            sudo chmod 644 /mnt/macosroot/System/Library/LaunchDaemons/com.apple.opendirectorydInstaller.plist
+          fi
+          if [ -f /mnt/macosroot/System/Library/LaunchDaemons/com.apple.WindowServer.plist ]; then
+            sudo python3 - <<'PY'
+          import plistlib
+          p = '/mnt/macosroot/System/Library/LaunchDaemons/com.apple.WindowServer.plist'
+          with open(p, 'rb') as f:
+              d = plistlib.load(f)
+          d['StandardOutPath'] = '/dev/console'
+          d['StandardErrorPath'] = '/dev/console'
+          with open(p, 'wb') as f:
+              plistlib.dump(d, f)
+          PY
+            sudo chmod 644 /mnt/macosroot/System/Library/LaunchDaemons/com.apple.WindowServer.plist
+          fi
+          # BaseSystem lacks /usr/bin/ssh-keygen; pre-generate host keys in /var/tmp where /etc/ssh symlinks point.
+          for ktype in ed25519 rsa ecdsa; do
+            sudo rm -f "$D/private/var/tmp/ssh_host_${ktype}_key" "$D/private/var/tmp/ssh_host_${ktype}_key.pub"
+            sudo ssh-keygen -q -t "$ktype" -N "" -f "$D/private/var/tmp/ssh_host_${ktype}_key"
+            sudo chmod 600 "$D/private/var/tmp/ssh_host_${ktype}_key"
+            sudo ln -sfn "../../var/tmp/ssh_host_${ktype}_key.pub" "$D/private/etc/ssh/ssh_host_${ktype}_key.pub"
+          done
+          grep -q '^sshd:' "$D/private/etc/passwd" || \
+            printf 'sshd:*:75:75:sshd Privilege separation:/var/empty:/usr/bin/false\n' | sudo tee -a "$D/private/etc/passwd" >/dev/null
+          grep -q '^sshd:' "$D/private/etc/master.passwd" || \
+            printf 'sshd:*:75:75::0:0:sshd Privilege separation:/var/empty:/usr/bin/false\n' | sudo tee -a "$D/private/etc/master.passwd" >/dev/null
+          grep -q '^sshd:' "$D/private/etc/group" || \
+            printf 'sshd:*:75:\n' | sudo tee -a "$D/private/etc/group" >/dev/null
+          sudo chmod 644 "$D/private/etc/passwd" "$D/private/etc/group"
+          sudo chmod 600 "$D/private/etc/master.passwd"
+          sudo chown 0:0 "$D/private/etc/passwd" "$D/private/etc/master.passwd" "$D/private/etc/group"
+          for sbdir in /mnt/macosroot/usr/share/sandbox /mnt/macosroot/System/Library/Sandbox/Profiles; do
+            sudo mkdir -p "$sbdir"
+            printf '(version 1)\n(allow default)\n' | sudo tee "$sbdir/com.openssh.sshd.sb" >/dev/null
+            sudo chmod 644 "$sbdir/com.openssh.sshd.sb"
+            sudo chown 0:0 "$sbdir/com.openssh.sshd.sb"
+          done
+          sudo tee "$D/private/etc/ssh/sshd_config.d/00-unixnu.conf" >/dev/null <<'SSHDCONF'
+          HostKey /etc/ssh/ssh_host_ed25519_key
+          HostKey /etc/ssh/ssh_host_rsa_key
+          HostKey /etc/ssh/ssh_host_ecdsa_key
+          PermitRootLogin prohibit-password
+          PubkeyAuthentication yes
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          UsePAM no
+          StrictModes no
+          UseDNS no
+          SSHDCONF
+          sudo chmod 644 "$D/private/etc/ssh/sshd_config.d/00-unixnu.conf"
+          if [ -n "${SSH_PUBKEY:-}" ]; then
+            printf '%s\n' "$SSH_PUBKEY" | sudo tee "$D/private/var/root/.ssh/authorized_keys" >/dev/null
+            sudo chmod 600 "$D/private/var/root/.ssh/authorized_keys"
+          fi
+          sudo chown -R 0:0 "$D/private/var/root/.ssh" "$D/private/etc/ssh/sshd_config.d"
+          test -f /mnt/macosroot/private/var/db/dslocal/nodes/Default/users/_distnote.plist
+          test -f /mnt/macosroot/private/etc/passwd
+          # Keep root writable (rootrw=1) and avoid mount_tmpfs over pre-populated Data.
+          if [ -f "$D/private/etc/rc.cdrom.sh" ]; then
+            sudo sed -i 's/^mount -u -o ro \//# mount -u -o ro \/ (kept rw for HFS root)/' "$D/private/etc/rc.cdrom.sh"
+          fi
+          if [ -f /mnt/macosroot/usr/libexec/rc.temporaryDataVolume.sh ]; then
+            sudo python3 - <<'PY'
+          p = '/mnt/macosroot/usr/libexec/rc.temporaryDataVolume.sh'
+          s = open(p).read()
+          guard = '#!/bin/sh\nif [ -d /System/Volumes/Data/private/var/db/dslocal/nodes ]; then\n  mkdir -p /var/run /var/tmp /var/log/dm\n  /usr/libexec/bs-data-tasks || true\n  exit 0\nfi\n'
+          if s.startswith('#!/bin/sh\n'):
+              s = guard + s[len('#!/bin/sh\n'):]
+              open(p, 'w').write(s)
+          PY
+          fi
+          echo "== tree =="
+          sudo du -sh /mnt/macosroot
+          ls /mnt/macosroot
+
+      - name: 'Add the bring-up job (best effort: prints to /dev/console once launchd runs)'
+        run: |
+          set -euo pipefail
+          M=/mnt/macosroot
+          # BaseSystem launchd scans /System/Library/LaunchDaemons (not /Library/LaunchDaemons).
+          sudo mkdir -p "$M/System/Library/LaunchDaemons" "$M/System/Volumes/Data/Library/LaunchDaemons"
+          sudo tee "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" >/dev/null <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>Label</key><string>com.unixnu.macosbringup</string>
+            <key>ProgramArguments</key><array>
+              <string>/bin/sh</string><string>-c</string>
+              <string>echo UNI-MACOS-BRINGUP-OK; /usr/bin/uname -a; /usr/bin/sw_vers; /bin/ps aux | /usr/bin/head -n 15</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+            <key>StandardOutPath</key><string>/dev/console</string>
+            <key>StandardErrorPath</key><string>/dev/console</string>
+          </dict></plist>
+          PLIST
+          sudo cp "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" \
+            "$M/System/Volumes/Data/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
+          sudo chown 0:0 "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" \
+            "$M/System/Volumes/Data/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
+          sudo chmod 644 "$M/System/Library/LaunchDaemons/com.unixnu.macosbringup.plist" \
+            "$M/System/Volumes/Data/Library/LaunchDaemons/com.unixnu.macosbringup.plist"
+          sudo tee "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist" >/dev/null <<'SSHDPLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>Label</key><string>com.unixnu.sshd</string>
+            <key>ProgramArguments</key><array>
+              <string>/usr/sbin/sshd</string><string>-D</string><string>-e</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key><true/>
+            <key>StandardOutPath</key><string>/dev/console</string>
+            <key>StandardErrorPath</key><string>/dev/console</string>
+          </dict></plist>
+          SSHDPLIST
+          sudo chown 0:0 "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist"
+          sudo chmod 644 "$M/System/Library/LaunchDaemons/com.unixnu.sshd.plist"
+          echo "bring-up job installed"
+
+      - name: PAC-strip the arm64e userland
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          # strip_tree.py walks the tree, calls pacstrip.sign() in one process (ldid is fetched + pinned
+          # by jailbreak.host_ldid on first use) and keeps identifiers/entitlements.
+          sudo -E env HOME="$HOME" python3 tools/macos/strip_tree.py /mnt/macosroot 2>&1 | tail -15
+          sudo -E env HOME="$HOME" python3 tools/renegade/pacstrip.py --scan /mnt/macosroot/usr/lib/dyld | tail -3
+
+      - name: 'PAC-strip the dyld shared cache (macOS userland links against it)'
+        if: inputs.strip_cache == 'true'
+        run: |
+          set -uo pipefail
+          cd "$GITHUB_WORKSPACE"
+          # Every macOS binary (launchd included) runs its libSystem code from the cache: without this
+          # rewrite the first PAC instruction in a cached image is a SIGILL on this PAuth-less CPU.
+          sudo -E env HOME="$HOME" RENEGADE_PLATFORM=linux python3 tools/renegade/pacstrip_cache.py \
+            /mnt/macosroot/System/Library/dyld --jobs "$(nproc)" 2>&1 | tail -20
+          grep -a -o 'corecrypto' /mnt/macosroot/System/Library/dyld/dyld_shared_cache_arm64e | head -1 || true
+          sudo -E env HOME="$HOME" RENEGADE_PLATFORM=linux python3 tools/renegade/fips_rehmac.py \
+            /mnt/macosroot/System/Library/dyld --patch 2>&1 | tail -6 || \
+            echo "WARN: fips_rehmac skipped"
+
+      - name: Fix owners, unmount, fsck
+        run: |
+          set -euo pipefail
+          sudo chown -R 0:0 /mnt/macosroot/System /mnt/macosroot/usr /mnt/macosroot/bin /mnt/macosroot/sbin \
+            /mnt/macosroot/Library /mnt/macosroot/private /mnt/macosroot/Applications || true
+          sudo chown -R 272:272 /mnt/macosroot/System/Volumes/Data/private/var/db/diagnostics \
+            /mnt/macosroot/System/Volumes/Data/private/var/db/uuidtext || true
+          sync
+          sudo umount /mnt/macosroot
+          sudo losetup -d "$RDEV" || true
+          fsck.hfsplus -f -n "$WORK/macos15-recovery.img" 2>&1 | tail -5
+          ls -l "$WORK/macos15-recovery.img"
+          sha256sum "$WORK/macos15-recovery.img"
+
+      - name: Compress and split for the artifact
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/upload
+          IMG="$WORK/macos15-recovery.img"
+          [ -f "$IMG" ] || { echo "no image"; exit 1; }
+          zstd -q -T0 -6 "$IMG" -o /tmp/upload/macos15-recovery.img.zst
+          cd /tmp/upload
+          split -b 1800M macos15-recovery.img.zst macos15-recovery.img.zst.part-
+          rm -f macos15-recovery.img.zst
+          ls -l
+          sha256sum ./*
+
+      - name: Upload the root image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos15-recovery-root
+          path: /tmp/upload/*
+          if-no-files-found: warn
+          compression-level: 0

@@ -1,0 +1,153 @@
+name: tvOS boot image (raphael)
+
+# Packs a fastboot-bootable Android boot image (boot-raphael-tvos26.img or boot-raphael-tvos18.img)
+# combining:
+#   1. Project Aloha UEFI + UniXNU/DarwinBoot base image (from firmware-only workflow run)
+#   2. Heartwood XNU kernel (from xnu-tvos26.yml for tvOS 26, or xnu.yml for tvOS 18)
+#   3. AppleTV5,3 (J42dAP) Apple Device Tree extracted live from the official tvOS IPSW
+
+on:
+  workflow_dispatch:
+    inputs:
+      tvos_target:
+        description: Target tvOS release
+        required: true
+        default: tvos26
+        type: choice
+        options:
+          - tvos26
+          - tvos18
+      firmware_run_id:
+        description: Workflow run ID of 'firmware-only' in this repo (empty = latest successful run)
+        required: false
+        default: ""
+      kernel_run_id:
+        description: Workflow run ID of 'xnu-tvos26' (or 'xnu' for tvos18) in this repo (empty = latest successful run)
+        required: false
+        default: ""
+      points:
+        description: Logical display canvas WxH (1920x1080 = native 1080p Apple TV HD)
+        required: false
+        default: "1920x1080"
+      display_scale:
+        description: Display scale factor (1 for 1080p TV, 2 for HiDPI)
+        required: false
+        default: "1"
+      read_write_root:
+        description: Mount userdata HFS+ root read-write (enable only AFTER flashing tvOS root to userdata)
+        type: boolean
+        default: false
+      extra_boot_args:
+        description: Extra kernel boot-args to append (optional)
+        required: false
+        default: ""
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools (mtools, ipsw)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mtools python3 curl
+          curl -sL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/blacktop/ipsw/releases/latest -o /tmp/ipsw.json
+          URL=$(python3 - <<'PY'
+          import json, sys
+          r = json.load(open('/tmp/ipsw.json'))
+          for a in r.get('assets', []):
+              if a['name'].startswith('ipsw_') and 'linux_x86_64' in a['name'] and a['name'].endswith('.deb'):
+                  print(a['browser_download_url']); break
+          PY
+          )
+          curl -sL --retry 3 "$URL" -o /tmp/ipsw.deb
+          sudo apt-get install -y -qq /tmp/ipsw.deb
+
+      - name: Download UEFI base image and XNU kernel from Actions runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/dl/fw /tmp/dl/kern
+
+          FW_RUN="${{ inputs.firmware_run_id }}"
+          if [ -z "$FW_RUN" ]; then
+            FW_RUN=$(gh run list --repo "${{ github.repository }}" --workflow firmware-only.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          fi
+          [ -n "$FW_RUN" ] || { echo "No successful firmware-only.yml run found. Please run 'firmware-only' workflow first!"; exit 1; }
+          echo "Using firmware-only run: $FW_RUN"
+          gh run download "$FW_RUN" --repo "${{ github.repository }}" -D /tmp/dl/fw
+
+          K_WF="xnu-tvos26.yml"
+          if [ "${{ inputs.tvos_target }}" = "tvos18" ]; then K_WF="xnu.yml"; fi
+          K_RUN="${{ inputs.kernel_run_id }}"
+          if [ -z "$K_RUN" ]; then
+            K_RUN=$(gh run list --repo "${{ github.repository }}" --workflow "$K_WF" --status success --limit 1 --json databaseId -q '.[0].databaseId')
+          fi
+          [ -n "$K_RUN" ] || { echo "No successful $K_WF run found. Please run '$K_WF' workflow first!"; exit 1; }
+          echo "Using kernel workflow $K_WF run: $K_RUN"
+          gh run download "$K_RUN" --repo "${{ github.repository }}" -D /tmp/dl/kern
+
+          find /tmp/dl -maxdepth 4 -type f -exec ls -lh {} \;
+
+      - name: Extract AppleTV5,3 (J42dAP) DeviceTree and build raphael tvOS ADT
+        env:
+          RENEGADE_TARGET: ${{ inputs.tvos_target }}
+        run: |
+          set -euo pipefail
+          DEVICE=$(python3 tools/renegade/targets.py device)
+          VERSION=$(python3 tools/renegade/targets.py version)
+          URL=$(ipsw download ipsw --device "$DEVICE" --version "$VERSION" --urls | tail -1)
+          echo "IPSW URL: $URL"
+          mkdir -p /tmp/adt
+          python3 tools/remotezip.py "$URL" DeviceTree.j42dap.im4p /tmp/adt
+          IM4P=$(find /tmp/adt -name 'DeviceTree.j42dap.im4p' | head -1)
+          [ -f "$IM4P" ] || { echo "DeviceTree.j42dap.im4p not found"; exit 1; }
+          ipsw img4 im4p extract "$IM4P" -o /tmp/adt/j42dap.adt
+          python3 tools/mkadt.py /tmp/adt/raphael-tvos.adt \
+            --board raphael \
+            --identity j42dap \
+            --adt-file /tmp/adt/j42dap.adt \
+            --display-scale "${{ inputs.display_scale }}" \
+            --points "${{ inputs.points }}"
+          ls -lh /tmp/adt/raphael-tvos.adt
+
+      - name: Pack boot-raphael-tvos.img
+        run: |
+          set -euo pipefail
+          BASE=$(find /tmp/dl/fw -name '*.img' -type f | head -1)
+          KERN=$(find /tmp/dl/kern -name 'kernel.*' -type f ! -name '*.dSYM*' ! -name '*.log' | head -1)
+          [ -f "$BASE" ] || { echo "No base .img found in firmware-only artifact"; exit 1; }
+          [ -f "$KERN" ] || { echo "No kernel.* found in kernel artifact"; exit 1; }
+          echo "BASE=$BASE"
+          echo "KERN=$KERN"
+
+          mkdir -p out
+          OUT="out/boot-raphael-${{ inputs.tvos_target }}.img"
+          chmod +x tools/raphael/mkboot-raphael.sh
+          RW=0
+          if [ "${{ inputs.read_write_root }}" = "true" ]; then RW=1; fi
+          if [ -n "${{ inputs.extra_boot_args }}" ]; then
+            export CMDLINE="debug=0xc serial=3 cpus=8 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetfb_hz=30 sweetusb=2 sweetlog=0 ${{ inputs.extra_boot_args }}"
+          fi
+          RAPHAEL_RW="$RW" sh tools/raphael/mkboot-raphael.sh "$BASE" "$KERN" /tmp/adt/raphael-tvos.adt "$OUT"
+          cp /tmp/adt/raphael-tvos.adt "out/raphael-${{ inputs.tvos_target }}.adt"
+          ls -lh out/
+          sha256sum out/*
+
+      - name: Upload tvOS boot image
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-raphael-${{ inputs.tvos_target }}
+          path: out/
+          retention-days: 30

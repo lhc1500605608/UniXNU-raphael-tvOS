@@ -1,0 +1,31 @@
+# Build trees / checkouts (filled by the CI or local runs, never committed)
+unixnu/
+uefi/
+guacamole-ref/
+build-tree/
+out/
+.cache/
+research/
+
+# Generated / user-supplied binary inputs (kept out of git on purpose)
+inputs/
+*.macho
+*.dtb
+*.adt
+*.im4p
+*.img
+*.fd
+# the geoblock table, generated at build time by tools/geoblock/mk_geoblock_cn.py
+xnu/patches-11215/sweet_geoblock_cn.h
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+logs/

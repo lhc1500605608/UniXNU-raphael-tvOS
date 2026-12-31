@@ -1,0 +1,210 @@
+name: tvOS root (Renegade, tvOS 26 / tvOS 18)
+
+# Builds a flashable HFS+ root image for Redmi K20 Pro (raphael, SM8150) from the official
+# AppleTV5,3 (Apple TV HD, pure arm64, no PAC) IPSW:
+#   - tvos26: tvOS 26.6.1 (23L781)  [default]
+#   - tvos18: tvOS 18.6   (22M84)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tvos_target:
+        description: Target tvOS release (tvos26 = 26.6.1 / 23L781, tvos18 = 18.6 / 22M84)
+        required: true
+        default: tvos26
+        type: choice
+        options:
+          - tvos26
+          - tvos18
+      size:
+        description: Root HFS+ image size (e.g. 20g for quick test, or your userdata size minus 16 MiB)
+        required: false
+        default: "20g"
+      jobs:
+        description: Parallel copy jobs (empty = nproc)
+        required: false
+        default: ""
+      gpu_firmware_url:
+        description: Release tag in this repo with GPU firmware (empty = skip)
+        required: false
+        default: ""
+      ssh_pubkey:
+        description: YOUR OWN OpenSSH public key for root over USB SSH (empty = no SSH login)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tvos-root-${{ inputs.tvos_target }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RENEGADE_TARGET: ${{ inputs.tvos_target }}
+
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare workspace on large disk
+        run: |
+          set -euo pipefail
+          df -h / /mnt || true
+          sudo mkdir -p /mnt/renegade-research && sudo chown "$USER" /mnt/renegade-research
+          rm -rf research && ln -s /mnt/renegade-research research
+          chmod +x tools/renegade/renegade tools/renegade/*.sh
+          python3 tools/renegade/targets.py
+
+      - name: Host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3 curl hfsprogs util-linux zstd dropbear-bin \
+            cmake g++ git libfuse3-dev libbz2-dev zlib1g-dev libattr1-dev fuse3 \
+            pkg-config libtool autoconf
+          sudo modprobe hfsplus && grep hfsplus /proc/filesystems || true
+
+      - name: Build apfs-fuse
+        run: |
+          set -euo pipefail
+          git clone -q --recursive https://github.com/sgan81/apfs-fuse /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build -DCMAKE_BUILD_TYPE=Release >/tmp/apfs-cmake.log
+          make -C /tmp/apfs-fuse/build -j"$(nproc)" >/tmp/apfs-make.log 2>&1 || { tail -40 /tmp/apfs-make.log; exit 1; }
+          sudo install /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/
+          command -v apfs-fuse
+
+      - name: Install ipsw CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -sL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/blacktop/ipsw/releases/latest -o /tmp/ipsw.json
+          URL=$(python3 - <<'PY'
+          import json, sys
+          r = json.load(open('/tmp/ipsw.json'))
+          if 'assets' not in r:
+              sys.exit('GitHub API: %s' % r.get('message', r))
+          for a in r['assets']:
+              n = a['name']
+              if n.startswith('ipsw_') and 'linux_x86_64' in n and n.endswith('.deb'):
+                  print(a['browser_download_url']); break
+          PY
+          )
+          [ -n "$URL" ] || { echo "no ipsw linux .deb asset"; exit 1; }
+          curl -sL --retry 3 "$URL" -o /tmp/ipsw.deb
+          sudo apt-get install -y -qq /tmp/ipsw.deb
+          ipsw version 2>/dev/null | head -1 || true
+
+      - name: Fetch and decrypt tvOS OS dmg
+        run: |
+          set -euo pipefail
+          bash tools/renegade/renegade fetch 2>&1 | tail -40
+          du -sh research/* 2>/dev/null | head
+
+      - name: Fetch prebuilt berga-tools (dropbear/dash/toybox/sweetnet)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo -E bash tools/renegade/renegade fetch-tools 2>&1 | tail -20 || true
+
+      - name: Build tvOS HFS+ root image
+        env:
+          RENEGADE_SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          JOBS="${{ inputs.jobs }}"
+          [ -n "$JOBS" ] || JOBS="$(nproc)"
+          # Pure arm64 tvOS: skip iOS-only PosterBoard/BGMTL/JB by default for clean first bring-up
+          sudo -E env \
+            SWEET_QUIET=1 \
+            RENEGADE_NO_POSTERBOARD=1 \
+            RENEGADE_NO_BGMTL=1 \
+            RENEGADE_NO_JB=1 \
+            RENEGADE_NO_WALLPAPER=1 \
+            RENEGADE_SSH_PUBKEY="$RENEGADE_SSH_PUBKEY" \
+            bash tools/renegade/renegade root --delete-sources --no-jb --size "${{ inputs.size }}" --jobs "$JOBS" 2>&1 | tail -100
+          sudo chown -R "$USER" research
+          find -L research -maxdepth 4 \( -name '*.img' -o -name '*.simg' \) -exec ls -lh {} \;
+
+      - name: Inject optional GPU firmware
+        if: inputs.gpu_firmware_url != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RAW=$(find -L research -name '*.img' -type f -size +1G | head -1)
+          if [ -z "$RAW" ]; then
+            SIMG=$(find -L research -name '*.simg' -type f | head -1)
+            [ -n "$SIMG" ] || { echo "no root image found"; exit 1; }
+            RAW="${SIMG%.simg}.img"
+            python3 tools/renegade/simg2img.py "$SIMG" "$RAW"
+            rm -f "$SIMG"
+          fi
+          mkdir -p /tmp/gpufw
+          gh release download "${{ inputs.gpu_firmware_url }}" --repo "${{ github.repository }}" -D /tmp/gpufw --clobber
+          MNT=/mnt/renegade-research/gpufw-mnt
+          mkdir -p "$MNT"
+          sudo modprobe hfsplus
+          DEV=$(sudo losetup --find --show "$RAW")
+          sudo mount -t hfsplus -o rw,force "$DEV" "$MNT"
+          sudo mkdir -p "$MNT/usr/local/share/firmware"
+          sudo cp /tmp/gpufw/* "$MNT/usr/local/share/firmware/"
+          sudo chown 0:0 "$MNT/usr/local/share/firmware"/*
+          sudo chmod 644 "$MNT/usr/local/share/firmware"/*
+          sync
+          sudo umount "$MNT"
+          sudo losetup -d "$DEV"
+
+      - name: Set SSH authorized_keys (if provided)
+        env:
+          SSH_PUBKEY: ${{ inputs.ssh_pubkey }}
+        run: |
+          set -euo pipefail
+          RAW=$(find -L research -name '*.img' -type f -size +1G | head -1 || true)
+          [ -n "$RAW" ] || exit 0
+          case "$SSH_PUBKEY" in *PRIVATE*) echo "Refusing private key"; exit 1 ;; esac
+          sudo mkdir -p /mnt/ssh
+          sudo modprobe hfsplus
+          DEV=$(sudo losetup --find --show "$RAW")
+          sudo mount -t hfsplus -o rw,force "$DEV" /mnt/ssh
+          AK=/mnt/ssh/private/var/root/.ssh/authorized_keys
+          if [ -n "$SSH_PUBKEY" ]; then
+            sudo mkdir -p /mnt/ssh/private/var/root/.ssh
+            printf '%s\n' "$SSH_PUBKEY" | head -1 | sudo tee "$AK" >/dev/null
+            sudo chown -R 0:0 /mnt/ssh/private/var/root/.ssh
+            sudo chmod 700 /mnt/ssh/private/var/root/.ssh
+            sudo chmod 600 "$AK"
+          else
+            sudo rm -f "$AK"
+          fi
+          sync
+          sudo umount /mnt/ssh
+          sudo losetup -d "$DEV"
+
+      - name: Compress and stage root image
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/upload
+          simg=$(find -L research -name '*.simg' -type f | head -1 || true)
+          if [ -n "$simg" ]; then
+            zstd -q -T0 -6 "$simg" -o "/tmp/upload/${{ inputs.tvos_target }}-root.simg.zst"
+          else
+            raw=$(find -L research -name '*.img' -type f -size +1G | head -1 || true)
+            [ -n "$raw" ] || { echo "no root image to pack"; exit 1; }
+            zstd -q -T0 -6 "$raw" -o "/tmp/upload/${{ inputs.tvos_target }}-root.img.zst"
+          fi
+          ls -lh /tmp/upload
+          sha256sum /tmp/upload/*
+
+      - name: Upload tvOS root artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.tvos_target }}-root
+          path: /tmp/upload/
+          retention-days: 14

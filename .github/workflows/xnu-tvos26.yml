@@ -1,0 +1,174 @@
+name: raphael kernel (xnu-12377, tvOS 26 / iOS 26)
+
+# Builds the Bergamota / ios-sweet xnu-12377 kernel (macOS 26.5 / tvOS 26 era, MACHINE_CONFIG=SWEET)
+# for Redmi K20 Pro (raphael, SM8150) on a GitHub macOS runner.
+# Fetches upstream ry-diffusion/Bergamota xnu/patches-12377 at build time, then optionally attempts
+# to layer K20 Pro's board/touch/keys patch (0260-raphael-board-keys-touch.patch).
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_version:
+        description: macOS release whose xnu to build (26.5 = xnu-12377, tvOS 26 / iOS 26 era)
+        default: "26.5"
+      runner:
+        description: GitHub Actions macOS runner (macos-26 recommended for Xcode 26.x)
+        default: "macos-26"
+      xcode_version:
+        description: Specific Xcode version prefix on the runner (empty = auto-select 26.x)
+        default: ""
+      kernel_config:
+        description: RELEASE / DEVELOPMENT / DEBUG
+        default: DEVELOPMENT
+      apply_raphael_patches:
+        description: Try applying raphael 0260 board/keys/touch patch on top of Bergamota patches-12377
+        type: boolean
+        default: true
+      strict_raphael_patches:
+        description: Fail build if raphael 0260 patch does not apply cleanly on 12377 (false = warn and build base SWEET SM8150 kernel)
+        type: boolean
+        default: false
+      keep_going:
+        description: make -k (collect all compile errors in one run)
+        default: "true"
+
+concurrency:
+  group: xnu-tvos26-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+  DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+  BERGAMOTA_REPO: https://github.com/ry-diffusion/Bergamota
+  MACOS_VERSION: ${{ inputs.macos_version || '26.5' }}
+  KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+  MACHINE_CONFIG: SWEET
+  CACHE_VERSION: v1-12377
+  CCACHE: ccache
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_COMPRESS: "1"
+  CCACHE_MAXSIZE: 5G
+  CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
+  CCACHE_COMPILERCHECK: content
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch darwin-xnu-build and Bergamota patches-12377
+        run: |
+          set -euo pipefail
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+
+          # Sparse-checkout only xnu/patches-12377 from upstream Bergamota
+          git clone --depth 1 --filter=blob:none --sparse "$BERGAMOTA_REPO" bergamota
+          git -C bergamota sparse-checkout set xnu/patches-12377
+
+          PDIR=dxb/patches/26.0
+          mkdir -p "$PDIR"
+          for f in bergamota/xnu/patches-12377/*.patch bergamota/xnu/patches-12377/*.sh; do
+            [ -e "$f" ] || continue
+            cp "$f" "$PDIR/sweet-$(basename "$f")"
+          done
+          # Copy any helper C/H files staged by *.sh scripts inside patches-12377
+          for f in bergamota/xnu/patches-12377/*; do
+            [ -f "$f" ] || continue
+            case "$f" in *.patch|*.sh) continue ;; esac
+            cp "$f" "$PDIR/"
+          done
+
+          # Optionally layer K20 Pro's board/keys/touch patch (0260) on top
+          if [ "${{ inputs.apply_raphael_patches }}" = "true" ]; then
+            cp xnu/patches-11215/0260-raphael-board-keys-touch.patch "$PDIR/sweet-9260-raphael-board-keys-touch.patch"
+          fi
+
+          # No Apple KDK required when using stub CoreEntitlements
+          rm -f "$PDIR/00_setup_coreentitlements.sh"
+
+          # libfirehose_kernel is built arm64e-only; SWEET kernel is plain arm64
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+
+          if [ "${{ inputs.strict_raphael_patches }}" = "true" ]; then
+            python3 - <<'PY'
+            p = 'dxb/build.sh'
+            s = open(p).read()
+            needle = '                warning "Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}"\n'
+            if needle in s:
+                s = s.replace(needle, needle + '                case "$(basename "${PATCH}")" in [0-9]*|sweet-*) error "our patch does not apply: ${PATCH}"; exit 1 ;; esac\n')
+                open(p, 'w').write(s)
+            PY
+          fi
+          echo "Total files in $PDIR: $(ls "$PDIR" | wc -l)"
+
+      - name: Deps & Xcode selection
+        run: |
+          set -euo pipefail
+          brew install jq cmake ninja ccache bash || true
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes /usr/local/bin/gum >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes /usr/local/bin/gum
+          sw_vers
+          ls -d /Applications/Xcode*.app
+          if [ -n "${{ inputs.xcode_version }}" ]; then
+            XC=$(ls -d /Applications/Xcode_${{ inputs.xcode_version }}*.app | sort -V | tail -1)
+          else
+            XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          fi
+          echo "Selected Xcode: $XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --find iig
+          echo "XCODE_VER=$(xcodebuild -version | tr '\n ' '--')" >> "$GITHUB_ENV"
+          ccache --version | head -1
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VER }}-${{ env.MACOS_VERSION }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VER }}-${{ env.MACOS_VERSION }}-
+
+      - name: Build xnu-12377 (SWEET)
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/no-kdk"
+          export KDKROOT="$PWD/no-kdk"
+          export BOUND_CHECKS=0
+          if [ "${{ inputs.keep_going }}" = "true" ]; then
+            export MAKEFLAGS="-k"
+          fi
+          BASH_BIN=$(command -v /opt/homebrew/bin/bash || command -v /usr/local/bin/bash || command -v bash)
+          cd dxb
+          "$BASH_BIN" build.sh 2>&1 | tee ../xnu-12377-build.log
+          ls -lh fakeroot/System/Library/Kernels/
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VER }}-${{ env.MACOS_VERSION }}-${{ github.run_id }}
+
+      - name: Stage kernel artifact
+        if: always()
+        run: |
+          mkdir -p out
+          cp xnu-12377-build.log out/ || true
+          find dxb/fakeroot/System/Library/Kernels -maxdepth 2 -type f -name 'kernel.*' -exec cp -v {} out/ \; || true
+          ls -lh out/
+          sha256sum out/kernel.* 2>/dev/null || shasum -a 256 out/kernel.* 2>/dev/null || true
+
+      - name: Upload xnu-12377 kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-12377-raphael
+          path: out/
+          retention-days: 30
